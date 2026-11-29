@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 #
-# Build a DMG from an built .app, then sign + notarize + staple.
-# Also signs + notarizes + staples the .app itself.
+# Sign, notarize, and staple the app, then package it for DMG and updater installs.
+# The updater archive and its Tauri signature are written next to the finished DMG.
 #
 # Required env:
 #   APPLE_SIGN_ID
 #   APPLE_NOTARY_KEY_ID
 #   APPLE_NOTARY_ISSUER_ID
 #   APPLE_NOTARY_KEY_PATH
+#   TAURI_SIGNING_PRIVATE_KEY_PATH or TAURI_SIGNING_PRIVATE_KEY
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD (optional for interactive signing)
 #
 # Usage:
 #   ./scripts/macos/build_dmg.sh \
@@ -22,6 +24,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TAURI_CLI="$SCRIPT_DIR/../../node_modules/.bin/tauri"
 SUPPORT_DIR="$SCRIPT_DIR/support"
 APPLESCPT_TEMPLATE="$SUPPORT_DIR/template.applescript"
 EULA_TEMPLATE_XML="$SUPPORT_DIR/eula-resources-template.xml"
@@ -114,10 +117,29 @@ xcrun notarytool --help >/dev/null 2>&1 || { echo "ERROR: notarytool not availab
 # ----------------------------
 # Paths and temp
 # ----------------------------
+if [[ ! -x "$TAURI_CLI" ]]; then
+  echo "ERROR: Install the project dependencies with npm ci to use the Tauri signer." >&2
+  exit 1
+fi
+# tauri build also accepts a key path in TAURI_SIGNING_PRIVATE_KEY.
+if [[ -f "${TAURI_SIGNING_PRIVATE_KEY:-}" && -z "${TAURI_SIGNING_PRIVATE_KEY_PATH:-}" ]]; then
+  export TAURI_SIGNING_PRIVATE_KEY_PATH="$TAURI_SIGNING_PRIVATE_KEY"
+  unset TAURI_SIGNING_PRIVATE_KEY
+fi
+if [[ -z "${TAURI_SIGNING_PRIVATE_KEY_PATH:-}" && -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  echo "ERROR: Set TAURI_SIGNING_PRIVATE_KEY_PATH or TAURI_SIGNING_PRIVATE_KEY for updater signing." >&2
+  exit 1
+fi
+
 APP_NAME="$(basename "$APP_PATH")"          # NetDia.app
 APP_BASENAME="${APP_NAME%.app}"            # NetDia
 
-WORK_ROOT="$(mktemp -d -t netdia-dmg.XXXXXX)"
+APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")"
+OUT_DIR="$(dirname "$OUT_DMG")"
+WORK_ROOT="$(mktemp -d "$OUT_DIR/.netdia-dmg.XXXXXX")"
+mkdir "$WORK_ROOT/output"
+PACKAGED_DMG="$WORK_ROOT/output/$(basename "$OUT_DMG")"
+UPDATER_ARCHIVE="$WORK_ROOT/output/$APP_NAME.tar.gz"
 STAGE_DIR="$WORK_ROOT/stage"
 ZIP_PATH="$WORK_ROOT/${APP_BASENAME}-notary.zip"
 
@@ -141,7 +163,8 @@ echo "==> Signing app: $APP_PATH"
 codesign --force --deep --timestamp --options runtime --sign "$APPLE_SIGN_ID" "$APP_PATH"
 
 echo "==> Verifying app signature"
-codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+codesign --verify --deep --strict --verbose=2 \
+  -R '=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$APP_PATH"
 
 # ----------------------------
 # 2. Notarize .app (zip)
@@ -168,13 +191,15 @@ echo "==> Gatekeeper check (.app)"
 spctl -a -vv --type execute "$APP_PATH" || true
 
 # ----------------------------
-# 4. Create staged folder (clean xattrs)
+# 4. Package the same staged app for both installation paths
 # ----------------------------
 echo "==> Staging app for DMG"
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 cp -R "$APP_PATH" "$STAGE_DIR/"
-xattr -cr "$STAGE_DIR/$APP_NAME" || true
+echo "==> Archiving and signing the updater for $APP_VERSION"
+COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata -czf "$UPDATER_ARCHIVE" -C "$STAGE_DIR" "$APP_NAME"
+"$TAURI_CLI" signer sign --app-version "$APP_VERSION" "$UPDATER_ARCHIVE"
 
 # Add Applications link (drag-to-install)
 ln -s /Applications "$STAGE_DIR/Applications"
@@ -259,7 +284,7 @@ DEV_NAME=""
 MOUNT_DIR=""
 
 echo "==> Converting to compressed UDZO: $OUT_DMG"
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$OUT_DMG" >/dev/null
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$PACKAGED_DMG" >/dev/null
 
 # ----------------------------
 # 6. Optional: Add EULA resources
@@ -287,7 +312,7 @@ if [[ -n "$EULA_FILE" ]]; then
   perl -0777 -pe "s/\\\$\\{EULA_FORMAT\\}/$EULA_FMT_KEY/g; s/\\\$\\{EULA_DATA\\}/$EULA_DATA/g" \
     "$EULA_TEMPLATE_XML" > "$TMP_EULA_XML"
 
-  hdiutil udifrez -xml "$TMP_EULA_XML" '' -quiet "$OUT_DMG" || {
+  hdiutil udifrez -xml "$TMP_EULA_XML" '' -quiet "$PACKAGED_DMG" || {
     echo "ERROR: Failed to add EULA resources" >&2
     exit 1
   }
@@ -298,26 +323,36 @@ fi
 # 7. Sign DMG
 # ----------------------------
 echo "==> Signing DMG"
-codesign --force --timestamp --sign "$APPLE_SIGN_ID" "$OUT_DMG"
-codesign --verify --verbose=2 "$OUT_DMG"
+codesign --force --timestamp --sign "$APPLE_SIGN_ID" "$PACKAGED_DMG"
+codesign --verify --verbose=2 "$PACKAGED_DMG"
 
 # ----------------------------
 # 8. Notarize + staple DMG
 # ----------------------------
 echo "==> Submitting DMG to notarytool (wait)"
-xcrun notarytool submit "$OUT_DMG" \
+xcrun notarytool submit "$PACKAGED_DMG" \
   --key "$APPLE_NOTARY_KEY_PATH" \
   --key-id "$APPLE_NOTARY_KEY_ID" \
   --issuer "$APPLE_NOTARY_ISSUER_ID" \
   --wait
 
 echo "==> Stapling DMG"
-xcrun stapler staple "$OUT_DMG"
-xcrun stapler validate "$OUT_DMG"
+xcrun stapler staple "$PACKAGED_DMG"
+xcrun stapler validate "$PACKAGED_DMG"
 
 echo "==> Gatekeeper check (.dmg)"
-spctl -a -vv --type install "$OUT_DMG" || true
+spctl -a -vv --type install "$PACKAGED_DMG" || true
+
+# Install the finished artifacts only after both signing workflows succeed.
+mv -f "$PACKAGED_DMG" "$OUT_DMG"
+mv -f "$UPDATER_ARCHIVE" "$UPDATER_ARCHIVE.sig" "$OUT_DIR/"
+(
+  cd "$OUT_DIR"
+  shasum -a 256 "$(basename "$OUT_DMG")" "$APP_NAME.tar.gz" "$APP_NAME.tar.gz.sig"
+) > "$OUT_DIR/artifacts-sha256.txt"
 
 echo
 echo "All Done!"
 echo "DMG: $OUT_DMG"
+echo "Updater: $OUT_DIR/$APP_NAME.tar.gz"
+echo "Signature: $OUT_DIR/$APP_NAME.tar.gz.sig"
